@@ -31,7 +31,7 @@ Press a button or move a stick to check the live preview. **Xbox 360 bridge** is
 
 ![The DS5 Bridge Controller tab with a Bluetooth connection, a virtual Xbox slot and the live preview](docs/screenshot-main.png)
 
-*The screenshot shows demo connection values and the controller drawing included in the distribution build.*
+*The screenshot shows demo connection values and the detailed controller artwork included in the app.*
 
 ## Make it yours
 

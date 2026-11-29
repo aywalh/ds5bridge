@@ -1,125 +1,33 @@
-//! The live DualSense preview: a dark controller drawn entirely in code (no images from anyone
-//! else) on a quiet blue halo. Pressed inputs turn white, sticks move, triggers fill.
-//! Grid: 420 x 280. The outline is a mirrored chain of curves, filled with a triangulated mesh.
-
+//! Embedded DualSense artwork and a quiet blue halo, with live input overlays.
 use crate::{decode::*, ipc::Status};
-use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, TextureHandle};
-use std::sync::OnceLock;
+use eframe::egui::{self, pos2, vec2, Color32, Painter, Rect, Shape, Stroke, TextureHandle};
 
-const WING: Color32 = Color32::from_rgb(30, 31, 36);
-const PLATE: Color32 = Color32::from_rgb(15, 16, 19);
-const WELL: Color32 = Color32::from_rgb(9, 10, 12);
-const EDGE: Color32 = Color32::from_rgb(72, 76, 88);
-const SYMBOL: Color32 = Color32::from_rgb(150, 155, 166);
-const LIT: Color32 = Color32::from_rgb(244, 247, 255);
-const INK: Color32 = Color32::from_rgb(32, 35, 42);
-const BLUE: Color32 = Color32::from_rgb(66, 105, 230);
+const BODY: &[u8] = include_bytes!("../assets/PS5-Bridge-controller.png");
+const CONTROLS: &[u8] = include_bytes!("../assets/PS5-Bridge-controls.png");
 
-type Pt = (f32, f32);
-
-/// Points along a cubic curve from `a` (excluded) to `d`.
-fn cubic(out: &mut Vec<Pt>, a: Pt, b: Pt, c: Pt, d: Pt) {
-    for i in 1..=12 {
-        let t = i as f32 / 12.0;
-        let u = 1.0 - t;
-        let f = |a: f32, b: f32, c: f32, d: f32| u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d;
-        out.push((f(a.0, b.0, c.0, d.0), f(a.1, b.1, c.1, d.1)));
+fn texture(p: &Painter, name: &'static str, bytes: &[u8]) -> TextureHandle {
+    let id = egui::Id::unique(name);
+    if let Some(t) = p.ctx().data_mut(|data| data.get_temp::<TextureHandle>(id)) {
+        return t;
     }
+    let im = image::load_from_memory(bytes)
+        .expect("embedded DualSense PNG")
+        .into_rgba8();
+    let color = egui::ColorImage::from_rgba_unmultiplied(
+        [im.width() as usize, im.height() as usize],
+        im.as_raw(),
+    );
+    let t = p
+        .ctx()
+        .load_texture(name, color, egui::TextureOptions::LINEAR);
+    p.ctx().data_mut(|data| data.insert_temp(id, t.clone()));
+    t
 }
 
-/// Left half from the top centre down to the bottom centre as curves [control, control, end];
-/// returns the whole outline with the right half mirrored.
-fn mirrored(start: Pt, segs: &[[Pt; 3]]) -> Vec<Pt> {
-    let mut l = vec![start];
-    for s in segs {
-        let cur = *l.last().unwrap();
-        cubic(&mut l, cur, s[0], s[1], s[2]);
-    }
-    let n = l.len();
-    let mut full = l.clone();
-    full.extend(l[1..n - 1].iter().rev().map(|&(x, y)| (420.0 - x, y)));
-    full
-}
-
-/// Ear clipping: triangle indices for a simple (non-self-intersecting) polygon.
-fn triangulate(pts: &[Pt]) -> Vec<u32> {
-    let cross = |a: Pt, b: Pt, c: Pt| (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
-    let area: f32 = (0..pts.len()).map(|i| cross((0.0, 0.0), pts[i], pts[(i + 1) % pts.len()])).sum();
-    let s = area.signum();
-    let mut idx: Vec<usize> = (0..pts.len()).collect();
-    let mut tris = vec![];
-    while idx.len() > 3 {
-        let n = idx.len();
-        let tri = |i: usize| (idx[(i + n - 1) % n], idx[i], idx[(i + 1) % n]);
-        let ear = (0..n).find(|&i| {
-            let (a, b, c) = tri(i);
-            let (a, b, c) = (pts[a], pts[b], pts[c]);
-            cross(a, b, c) * s > 1e-6
-                && !idx.iter().any(|&j| {
-                    let q = pts[j];
-                    q != a && q != b && q != c && cross(a, b, q) * s >= 0.0 && cross(b, c, q) * s >= 0.0 && cross(c, a, q) * s >= 0.0
-                })
-        });
-        match ear {
-            Some(i) => {
-                let (a, b, c) = tri(i);
-                tris.extend([a as u32, b as u32, c as u32]);
-                idx.remove(i);
-            }
-            // only straight (collinear) points left to drop
-            None => match (0..n).find(|&i| cross(pts[tri(i).0], pts[tri(i).1], pts[tri(i).2]).abs() <= 1e-6) {
-                Some(i) => {
-                    idx.remove(i);
-                }
-                None => break,
-            },
-        }
-    }
-    if idx.len() == 3 {
-        tris.extend(idx.iter().map(|&v| v as u32));
-    }
-    tris
-}
-
-struct Shell {
-    body: Vec<Pt>,
-    body_t: Vec<u32>,
-    plate: Vec<Pt>, // the darker centre, like the real two-tone shell
-    plate_t: Vec<u32>,
-}
-
-/// Outlines are built and triangulated once.
-fn shell() -> &'static Shell {
-    static S: OnceLock<Shell> = OnceLock::new();
-    S.get_or_init(|| {
-        let body = mirrored(
-            (210.0, 56.0),
-            &[
-                [(190.0, 56.0), (170.0, 56.0), (152.0, 56.0)],
-                [(128.0, 56.0), (116.0, 46.0), (92.0, 46.0)],
-                [(64.0, 46.0), (50.0, 58.0), (44.0, 80.0)],
-                [(34.0, 118.0), (22.0, 170.0), (20.0, 206.0)],
-                [(18.0, 248.0), (40.0, 270.0), (68.0, 270.0)],
-                [(96.0, 270.0), (108.0, 250.0), (118.0, 228.0)],
-                [(132.0, 200.0), (160.0, 196.0), (210.0, 196.0)],
-            ],
-        );
-        let plate = mirrored(
-            (210.0, 56.0),
-            &[
-                [(190.0, 56.0), (166.0, 56.0), (148.0, 56.0)],
-                [(140.0, 120.0), (114.0, 160.0), (118.0, 228.0)],
-                [(132.0, 200.0), (160.0, 196.0), (210.0, 196.0)],
-            ],
-        );
-        Shell { body_t: triangulate(&body), plate_t: triangulate(&plate), body, plate }
-    })
-}
-
-/// A soft blue halo behind the controller, made once as a small texture.
 fn glow(p: &Painter, area: Rect) {
-    static T: OnceLock<TextureHandle> = OnceLock::new();
-    let t = T.get_or_init(|| {
+    let id = egui::Id::unique("dualsense-blue-halo");
+    let cached = p.ctx().data_mut(|data| data.get_temp::<TextureHandle>(id));
+    let t = cached.unwrap_or_else(|| {
         let mut rgba = Vec::with_capacity(256 * 256 * 4);
         for y in 0..256 {
             for x in 0..256 {
@@ -128,191 +36,195 @@ fn glow(p: &Painter, area: Rect) {
                 rgba.extend_from_slice(&[66, 105, 230, alpha]);
             }
         }
-        p.ctx().load_texture("dualsense-halo", egui::ColorImage::from_rgba_unmultiplied([256, 256], &rgba), egui::TextureOptions::LINEAR)
+        let t = p.ctx().load_texture(
+            "dualsense-blue-halo",
+            egui::ColorImage::from_rgba_unmultiplied([256, 256], &rgba),
+            egui::TextureOptions::LINEAR,
+        );
+        p.ctx().data_mut(|data| data.insert_temp(id, t.clone()));
+        t
     });
-    let r = Rect::from_center_size(area.center() + vec2(0.0, area.height() * 0.12), vec2(area.width() * 1.15, area.height() * 1.2));
-    p.image(t.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+    let r = Rect::from_center_size(
+        area.center() + vec2(0.0, area.height() * 0.12),
+        vec2(area.width() * 1.20, area.height() * 1.28),
+    );
+    p.image(
+        t.id(),
+        r,
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+        Color32::WHITE,
+    );
 }
 
-/// Everything a part needs to draw itself.
-struct Pen<'a> {
-    p: &'a Painter,
-    o: Pos2,
-    k: f32,
-    pad: Pad,
-    st: Stroke,
+fn part(p: &Painter, texture: &TextureHandle, slot: usize, center: egui::Pos2, scale: f32, color: Color32) {
+    let uv = Rect::from_min_max(pos2(slot as f32 / 10., 0.), pos2((slot + 1) as f32 / 10., 1.));
+    p.image(texture.id(), Rect::from_center_size(center, vec2(128., 128.) * scale), uv, color);
 }
 
-impl Pen<'_> {
-    fn at(&self, x: f32, y: f32) -> Pos2 {
-        self.o + vec2(x, y) * self.k
-    }
-    fn on(&self, bit: u16) -> bool {
-        self.pad.buttons & bit != 0
-    }
-    fn pick(&self, on: bool) -> (Color32, Stroke) {
-        if on { (LIT, Stroke::new(self.st.width, LIT)) } else { (WELL, self.st) }
-    }
-    fn fill(&self, pts: &[Pt], tris: &[u32], color: Color32) {
-        let mut m = egui::Mesh::default();
-        for &(x, y) in pts {
-            m.colored_vertex(self.at(x, y), color);
-        }
-        m.indices = tris.to_vec();
-        self.p.add(Shape::mesh(m));
-    }
-    fn trace(&self, pts: &[Pt], stroke: Stroke) {
-        self.p.add(Shape::closed_line(pts.iter().map(|&(x, y)| self.at(x, y)).collect(), stroke));
-    }
-    fn trigger(&self, x0: f32, v: u8, name: &str) {
-        let t = Rect::from_min_max(self.at(x0, 0.0), self.at(x0 + 56.0, 30.0));
-        let cr = CornerRadius { nw: (14.0 * self.k) as u8, ne: (14.0 * self.k) as u8, sw: (3.0 * self.k) as u8, se: (3.0 * self.k) as u8 };
-        self.p.rect_filled(t, cr, WING);
-        if v > 0 {
-            let h = t.height() * v as f32 / 255.0;
-            self.p.rect_filled(Rect::from_min_max(pos2(t.left(), t.bottom() - h), t.max), if h > 14.0 * self.k { cr } else { CornerRadius::ZERO }, LIT);
-        }
-        self.p.rect_stroke(t, cr, self.st, StrokeKind::Inside);
-        self.p.text(t.center(), Align2::CENTER_CENTER, name, FontId::proportional(9.0 * self.k), if v > 150 { INK } else { SYMBOL });
-    }
-    fn bumper(&self, x0: f32, bit: u16, name: &str) {
-        let b = Rect::from_min_max(self.at(x0, 32.0), self.at(x0 + 72.0, 41.0));
-        let on = self.on(bit);
-        self.p.rect_filled(b, 4.5 * self.k, if on { LIT } else { WING });
-        self.p.rect_stroke(b, 4.5 * self.k, self.st, StrokeKind::Inside);
-        self.p.text(b.center(), Align2::CENTER_CENTER, name, FontId::proportional(7.0 * self.k), if on { INK } else { SYMBOL });
-    }
-    fn round(&self, c: Pt, r: f32, on: bool) {
-        let (fill, stroke) = self.pick(on);
-        self.p.circle_filled(self.at(c.0, c.1), r * self.k, fill);
-        self.p.circle_stroke(self.at(c.0, c.1), r * self.k, stroke);
-    }
-    /// Convex key relative to a centre.
-    fn key(&self, c: Pt, pts: &[Pt], on: bool) {
-        let (fill, stroke) = self.pick(on);
-        self.p.add(Shape::convex_polygon(pts.iter().map(|&(x, y)| self.at(c.0 + x, c.1 + y)).collect(), fill, stroke));
-    }
-    /// Well, a cap that follows the stick, a thin line from the centre while it is pushed.
-    fn stick(&self, c: Pt, x: f32, y: f32, bit: u16) {
-        let k = self.k;
-        let cc = self.at(c.0, c.1);
-        self.p.circle_filled(cc, 23.0 * k, WELL);
-        self.p.circle_stroke(cc, 23.0 * k, self.st);
-        let d = cc + vec2(x.clamp(-1.0, 1.0), -y.clamp(-1.0, 1.0)) * 9.0 * k;
-        let pressed = self.on(bit);
-        if x != 0.0 || y != 0.0 {
-            self.p.line_segment([cc, d], Stroke::new(1.4 * k, LIT.gamma_multiply(0.7)));
-        }
-        self.p.circle_filled(d, 15.0 * k, if pressed { LIT } else { WING });
-        self.p.circle_stroke(d, 15.0 * k, if pressed { Stroke::new(self.st.width, LIT) } else { self.st });
-        self.p.circle_stroke(d, 9.5 * k, Stroke::new(self.st.width * 0.8, if pressed { INK.gamma_multiply(0.5) } else { EDGE.gamma_multiply(0.6) }));
-    }
-}
-
-/// The live controller, fitted into `area`. A disconnected controller shows nothing pressed.
 pub fn paint(p: &Painter, area: Rect, status: &Status) {
     let p = &p.with_clip_rect(area.intersect(p.clip_rect()));
-    let live = status.controller != 0;
     glow(p, area);
-    let k = (area.width() / 430.0).min(area.height() / 290.0);
-    let pen = Pen {
-        p,
-        o: area.center() - vec2(210.0, 135.0) * k,
-        k,
-        pad: if live { status.pad } else { Pad::default() },
-        st: Stroke::new(k.max(1.0), EDGE),
+    let k = (area.width() / 576.0).min(area.height() / 500.0) * 0.91;
+    let origin = area.center() - vec2(288.0, 250.0) * k;
+    // Coordinates below refer to the original 800 Ã— 600 capture.
+    let at = |x: f32, y: f32| origin + vec2(x - 112.0, y - 20.0) * k;
+    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    let body = texture(p, "dualsense-body", BODY);
+    p.image(
+        body.id(),
+        Rect::from_min_size(origin, vec2(576.0, 500.0) * k),
+        uv,
+        Color32::WHITE,
+    );
+    let home = at(400., 295.);
+    p.circle_filled(home, 16. * k, Color32::from_rgb(39, 41, 43));
+    p.circle_filled(home + vec2(0., 0.8 * k), 14.4 * k, Color32::from_rgb(20, 22, 24));
+    let controls = texture(p, "ps5-bridge-controls", CONTROLS);
+    // A disconnected device always has neutral controls.
+    let pad = if status.controller != 0 {
+        status.pad
+    } else {
+        Pad::default()
     };
-    let pad = pen.pad;
-
-    pen.trigger(70.0, pad.lt, "L2");
-    pen.trigger(294.0, pad.rt, "R2");
-    pen.bumper(62.0, LB, "L1");
-    pen.bumper(286.0, RB, "R1");
-
-    let sh = shell();
-    pen.fill(&sh.body, &sh.body_t, WING);
-    pen.fill(&sh.plate, &sh.plate_t, PLATE);
-    pen.trace(&sh.plate, Stroke::new(pen.st.width, EDGE.gamma_multiply(0.5)));
-    pen.trace(&sh.body, pen.st);
-
-    // touchpad: flat top, bottom edge curving down in the middle
-    let mut tp = vec![(152.0, 60.0), (268.0, 60.0), (268.0, 106.0)];
-    cubic(&mut tp, (268.0, 106.0), (250.0, 122.0), (226.0, 124.0), (210.0, 124.0));
-    cubic(&mut tp, (210.0, 124.0), (194.0, 124.0), (170.0, 122.0), (152.0, 106.0));
-    p.add(Shape::convex_polygon(tp.iter().map(|&(x, y)| pen.at(x, y)).collect(), Color32::from_rgb(20, 21, 25), pen.st));
-    // blue light bars beside the touchpad
-    for (a, b) in [((146.0, 64.0), (142.0, 110.0)), ((274.0, 64.0), (278.0, 110.0))] {
-        let color = if live { BLUE } else { EDGE.gamma_multiply(0.6) };
-        p.line_segment([pen.at(a.0, a.1), pen.at(b.0, b.1)], Stroke::new(2.4 * k, color));
-        if live {
-            p.line_segment([pen.at(a.0, a.1), pen.at(b.0, b.1)], Stroke::new(7.0 * k, BLUE.gamma_multiply(0.18)));
-        }
-    }
-    // create / options
-    for (x, bit) in [(134.0, BACK), (286.0, START)] {
-        let (fill, stroke) = pen.pick(pen.on(bit));
-        let r = Rect::from_center_size(pen.at(x, 70.0), vec2(5.0, 13.0) * k);
-        p.rect_filled(r, 2.5 * k, fill);
-        p.rect_stroke(r, 2.5 * k, stroke, StrokeKind::Inside);
-    }
-    // d-pad: four arrow keys pointing at the centre
-    let arrow = [(-6.5, -21.0), (6.5, -21.0), (6.5, -9.0), (0.0, -3.5), (-6.5, -9.0)];
-    for (rot, bit) in [(0, UP), (1, RIGHT), (2, DOWN), (3, LEFT)] {
-        let pts: Vec<Pt> = arrow.iter().map(|&(x, y)| match rot { 0 => (x, y), 1 => (-y, x), 2 => (-x, -y), _ => (y, -x) }).collect();
-        pen.key((96.0, 112.0), &pts, pen.on(bit));
-    }
-    // face buttons with thin symbols
-    let fc = (324.0, 112.0);
-    for (i, (dx, dy, bit)) in [(0.0, -1.0, Y), (1.0, 0.0, B), (0.0, 1.0, A), (-1.0, 0.0, X)].into_iter().enumerate() {
-        let c = (fc.0 + dx * 21.0, fc.1 + dy * 21.0);
-        let pressed = pen.on(bit);
-        pen.round(c, 10.0, pressed);
-        let (cc, m) = (pen.at(c.0, c.1), 4.4 * k);
-        let st = Stroke::new((1.1 * k).max(0.9), if pressed { INK } else { SYMBOL });
-        match i {
-            0 => {
-                p.add(Shape::closed_line(vec![cc + vec2(0.0, -m), cc + vec2(m * 0.95, m * 0.7), cc + vec2(-m * 0.95, m * 0.7)], st));
-            }
-            1 => {
-                p.circle_stroke(cc, m, st);
-            }
-            2 => {
-                p.line_segment([cc + vec2(-m, -m) * 0.8, cc + vec2(m, m) * 0.8], st);
-                p.line_segment([cc + vec2(-m, m) * 0.8, cc + vec2(m, -m) * 0.8], st);
-            }
-            _ => {
-                p.rect_stroke(Rect::from_center_size(cc, vec2(m, m) * 1.6), 1.0, st, StrokeKind::Middle);
+    let on = |bit| pad.buttons & bit != 0;
+    let white = Color32::from_rgb(244, 247, 255);
+    let ring = |x, y, radius| {
+        let c = at(x, y);
+        p.circle_filled(c, (radius + 6.0) * k, Color32::from_white_alpha(18));
+        p.circle_filled(c, radius * k, white);
+    };
+    for (x, y, bit) in [
+        (560.0, 190.0, Y),
+        (598.0, 228.0, B),
+        (560.0, 265.0, A),
+        (522.0, 228.0, X),
+    ] {
+        if on(bit) {
+            ring(x, y, 15.0);
+            let c = at(x, y);
+            let r = 6.7 * k;
+            let st = Stroke::new(1.5 * k, Color32::from_rgb(32, 35, 42));
+            match bit {
+                Y => {
+                    p.add(Shape::closed_line(
+                        vec![
+                            c + vec2(0.0, -r),
+                            c + vec2(r, r * 0.75),
+                            c + vec2(-r, r * 0.75),
+                        ],
+                        st,
+                    ));
+                }
+                B => {
+                    p.circle_stroke(c, r, st);
+                }
+                A => {
+                    p.line_segment([c + vec2(-r, -r), c + vec2(r, r)], st);
+                    p.line_segment([c + vec2(-r, r), c + vec2(r, -r)], st);
+                }
+                _ => {
+                    p.rect_stroke(
+                        Rect::from_center_size(c, vec2(r * 1.7, r * 1.7)),
+                        0.0,
+                        st,
+                        egui::StrokeKind::Inside,
+                    );
+                }
             }
         }
     }
-    // speaker grille, PS button, mute button
-    for row in 0..3 {
-        for col in 0..(7 - row % 2) {
-            let x = 210.0 - (6 - row % 2) as f32 * 3.0 + col as f32 * 6.0;
-            p.circle_filled(pen.at(x, 134.0 + row as f32 * 5.0), 1.0 * k, EDGE);
+    for (x, y, bit) in [
+        (238.0, 198.0, UP),
+        (269.0, 228.0, RIGHT),
+        (238.0, 258.0, DOWN),
+        (208.0, 228.0, LEFT),
+    ] {
+        if on(bit) {
+            p.rect_filled(
+                Rect::from_center_size(at(x, y), vec2(23.0, 26.0) * k),
+                6.0 * k,
+                white,
+            );
         }
     }
-    pen.round((210.0, 162.0), 8.0, pen.on(GUIDE));
-    p.rect_stroke(Rect::from_center_size(pen.at(210.0, 180.0), vec2(12.0, 4.0) * k), 2.0 * k, pen.st, StrokeKind::Inside);
-
-    pen.stick((156.0, 164.0), pad.lx, pad.ly, LS);
-    pen.stick((264.0, 164.0), pad.rx, pad.ry, RS);
+    for (x, bit) in [(278.0, BACK), (521.0, START)] {
+        if on(bit) {
+            p.rect_filled(
+                Rect::from_center_size(at(x, 170.0), vec2(10.0, 22.0) * k),
+                5.0 * k,
+                white,
+            );
+        }
+    }
+    if on(GUIDE) {
+        ring(400.0, 295.0, 10.0);
+    }
+    for (i, (x, value)) in [(235., pad.lt), (562., pad.rt)].into_iter().enumerate() {
+        if value > 0 {
+            let center = at(x, 96.);
+            let clip = Rect::from_min_max(at(x - 64., 124. - 57. * value as f32 / 255.), at(x + 64., 160.));
+            part(&p.with_clip_rect(clip.intersect(p.clip_rect())), &controls, 2 + i, center + vec2(0., value as f32 / 255. * 2. * k), k, white);
+        }
+    }
+    for (i, (x, bit)) in [(240., LB), (556., RB)].into_iter().enumerate() {
+        if on(bit) { part(p, &controls, 4 + i, at(x, 147.), k, white); }
+    }
+    for (i, (x, dx, dy, bit)) in [
+        (315.0, pad.lx, pad.ly, LS),
+        (482.0, pad.rx, pad.ry, RS),
+    ].into_iter().enumerate() {
+        if dx != 0.0 || dy != 0.0 || on(bit) {
+            let center = at(x, 299.0);
+            p.circle_filled(center, 26.0 * k, Color32::from_rgb(10, 12, 15));
+            let moved = center + vec2(dx.clamp(-1.0, 1.0), -dy.clamp(-1.0, 1.0)) * 12.0 * k;
+            part(p, &controls, i, moved, k, Color32::WHITE);
+            if on(bit) {
+                p.circle_filled(moved, 20.0 * k, white);
+                p.circle_stroke(
+                    moved,
+                    13.0 * k,
+                    Stroke::new(1.5 * k, Color32::from_gray(55)),
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    /// The outlines must triangulate completely, or the controller would have holes.
     #[test]
-    fn outlines_fill_completely() {
-        let area = |pts: &[Pt]| (0..pts.len()).map(|i| { let (a, b) = (pts[i], pts[(i + 1) % pts.len()]); a.0 * b.1 - b.0 * a.1 }).sum::<f32>().abs() / 2.0;
-        let tri_area = |pts: &[Pt], t: &[u32]| t.chunks(3).map(|c| area(&[pts[c[0] as usize], pts[c[1] as usize], pts[c[2] as usize]])).sum::<f32>();
-        let sh = shell();
-        assert!((area(&sh.body) - tri_area(&sh.body, &sh.body_t)).abs() < 1.0, "body");
-        assert!((area(&sh.plate) - tri_area(&sh.plate, &sh.plate_t)).abs() < 1.0, "plate");
-        // an L shape, the simplest non-convex case
-        let l = [(0.0, 0.0), (2.0, 0.0), (2.0, 1.0), (1.0, 1.0), (1.0, 2.0), (0.0, 2.0)];
-        assert_eq!(triangulate(&l).len(), 12);
+    fn live_feedback_and_disconnect_render_consistently() {
+        use super::*;
+        fn vertices(status: Status) -> Vec<(f32, f32, Color32)> {
+            let ctx = egui::Context::default();
+            let area = Rect::from_min_size(pos2(0., 0.), vec2(576., 500.));
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(area), ..Default::default() }, |ui| {
+                let painter = ui.ctx().layer_painter(egui::LayerId::background());
+                paint(&painter, area, &status);
+            });
+            output.textures_delta.clear();
+            ctx.tessellate(output.shapes, output.pixels_per_point).into_iter().flat_map(|primitive| {
+                if let egui::epaint::Primitive::Mesh(mesh) = primitive.primitive {
+                    mesh.vertices.into_iter().map(|v| {
+                        assert!(v.pos.x.is_finite() && v.pos.y.is_finite());
+                        (v.pos.x, v.pos.y, v.color)
+                    }).collect()
+                } else { Vec::new() }
+            }).collect()
+        }
+        let neutral = vertices(Status::default());
+        let pressed = Pad { buttons: A | B | X | Y | UP | RIGHT | LB | RB | LS | RS | GUIDE | BACK | START,
+            lt: 128, rt: 255, lx: 0.8, ly: -0.5, rx: -0.7, ry: 1.0 };
+        assert_ne!(vertices(Status { controller: 1, pad: pressed, ..Default::default() }), neutral);
+        assert_eq!(vertices(Status { controller: 0, pad: pressed, ..Default::default() }), neutral);
+    }
+
+    #[test]
+    fn embedded_artwork_has_transparency() {
+        for bytes in [super::BODY, super::CONTROLS] {
+            let image = image::load_from_memory(bytes).unwrap().into_rgba8();
+            assert!(image.pixels().any(|p| p[3] == 0));
+            assert!(image.pixels().any(|p| p[3] == 255));
+        }
     }
 }

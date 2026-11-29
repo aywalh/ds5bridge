@@ -1,6 +1,6 @@
 [package]
 name = "ds5bridge"
-version = "1.0.4"
+version = "1.0.5"
 edition = "2021"
 description = "Use PlayStation controllers over USB or Bluetooth with optional Xbox 360 output on Windows. No telemetry."
 license = "MIT"
@@ -12,6 +12,8 @@ categories = ["hardware-support"]
 # lightweight: OpenGL (glow) instead of wgpu, no Linux/web parts; accesskit for screen readers
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "accesskit"] }
 
+
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 
 [profile.release]
 strip = true
